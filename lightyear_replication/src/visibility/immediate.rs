@@ -29,12 +29,14 @@ use bevy_ecs::{
     reflect::ReflectComponent,
     relationship::RelationshipTarget,
     schedule::{IntoScheduleConfigs, SystemSet},
-    system::Query,
+    system::{Commands, Local, Query, Res},
 };
 use bevy_platform::collections::hash_map::Entry;
 use bevy_reflect::Reflect;
+use bevy_time::{Time, Timer, TimerMode};
+use core::time::Duration;
 
-use crate::prelude::ReplicateLikeChildren;
+use crate::prelude::{Replicate, ReplicateLikeChildren};
 use crate::send::plugin::ReplicationBufferSet;
 use crate::send::sender::ReplicationSender;
 
@@ -173,6 +175,46 @@ impl NetworkVisibilityPlugin {
                     });
             });
     }
+
+    /// When a client disconnects, the `ReplicationSender` is removed. This means that
+    /// [`NetworkVisibility::update_visibility`] will never be called for entities
+    /// associated with that sender, and they will forever remain in the
+    /// [`NetworkVisibility::clients`] even if [`NetworkVisibility::lose_visibility`] is
+    /// called.
+    ///
+    /// This system will periodically check for any of these "hanging" clients and clean
+    /// them up.
+    fn cleanup_hanging_clients(
+        mut commands: Commands,
+        mut vis_query: Query<&mut NetworkVisibility>,
+        mut replicate_query: Query<&mut Replicate>,
+        time: Res<Time>,
+        mut timer: Local<Timer>,
+    ) {
+        if timer.duration().is_zero() {
+            *timer = Timer::new(Duration::from_secs(1), TimerMode::Repeating);
+            timer.tick(Duration::from_secs(1));
+        }
+        if timer.tick(time.delta()).just_finished() {
+            // Cleanup hanging from vis
+            for mut vis in &mut vis_query {
+                for client in vis.clients.clone().keys() {
+                    if commands.get_entity(client.clone()).is_err() {
+                        vis.clients.remove(client);
+                    }
+                }
+            }
+
+            // Cleanup hanging from replicate
+            for mut rep in &mut replicate_query {
+                for client in rep.senders.clone() {
+                    if commands.get_entity(client.clone()).is_err() {
+                        rep.senders.swap_remove(&client);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(SystemSet, Debug, Hash, PartialEq, Eq, Clone, Copy)]
@@ -192,7 +234,11 @@ impl Plugin for NetworkVisibilityPlugin {
         );
         app.add_systems(
             PostUpdate,
-            (Self::update_network_visibility.in_set(VisibilitySet::UpdateVisibility),),
+            ((
+                Self::update_network_visibility,
+                Self::cleanup_hanging_clients,
+            )
+                .in_set(VisibilitySet::UpdateVisibility),),
         );
     }
 }
